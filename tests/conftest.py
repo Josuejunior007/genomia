@@ -14,3 +14,6 @@ os.environ["APP_DATABASE_URL"] = "sqlite:///:memory:"
 os.environ["APP_DB_SCHEMA"] = "genomai_app"
 os.environ["APP_DB_AUTO_CREATE"] = "true"
 os.environ["APP_STORE_REQUIRE_REMOTE"] = "false"
+# A aplicação de mudanças é opt-in; não herde a configuração local do `.env`.
+os.environ["WRITE_DATABASE_URL"] = ""
+os.environ["DB_WRITE_ENABLED"] = "false"

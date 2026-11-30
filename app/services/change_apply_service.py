@@ -13,6 +13,7 @@ Regras de segurança:
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -29,6 +30,17 @@ from app.services.schema_service import SchemaService
 
 SUPPORTED_KINDS = {"index", "documentation"}
 MAX_COMMENT_LENGTH = 1000
+MAX_INDEX_COLUMNS = 8
+
+_IDENTIFIER = r'(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_]*)'
+_QUALIFIED_IDENTIFIER = rf"{_IDENTIFIER}(?:\s*\.\s*{_IDENTIFIER})?"
+_INDEX_SQL_RE = re.compile(
+    rf"CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?"
+    rf"(?:IF\s+NOT\s+EXISTS\s+)?{_QUALIFIED_IDENTIFIER}\s+ON\s+"
+    rf"(?P<table>{_QUALIFIED_IDENTIFIER})\s*"
+    rf"\((?P<columns>[^()]*)\)\s*;?\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 class ApplyBlockedError(Exception):
@@ -76,6 +88,81 @@ def _index_name(schema: str, table: str, column: str) -> str:
     return safe[:63]
 
 
+def _unquote_identifier(value: str) -> str:
+    """Remove aspas duplas de um identificador SQL, preservando o conteúdo."""
+    value = value.strip()
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        return value[1:-1].replace('""', '"')
+    return value
+
+
+def _split_qualified(value: str) -> list[str]:
+    """Divide ``schema.tabela`` (com ou sem aspas) em partes."""
+    return [_unquote_identifier(part) for part in re.findall(_IDENTIFIER, value)]
+
+
+def parse_column_list(value: str | None) -> list[str] | None:
+    """Interpreta ``coluna`` ou ``a, b``; devolve ``None`` se inválido.
+
+    O campo ``column_name`` guarda uma ou mais colunas separadas por vírgula.
+    Nada aqui é executado: os nomes são validados contra o snapshot depois.
+    """
+    if value is None:
+        return []
+    text = value.strip()
+    if not text:
+        return []
+    items = [item.strip() for item in text.split(",")]
+    if len(items) > MAX_INDEX_COLUMNS:
+        return None
+    columns: list[str] = []
+    for item in items:
+        if not re.fullmatch(_IDENTIFIER, item):
+            return None
+        columns.append(_unquote_identifier(item))
+    return columns
+
+
+def infer_index_columns(suggestion: Suggestion, table_name: str) -> list[str] | None:
+    """Extrai as colunas de um ``CREATE INDEX`` candidato, sem executá-lo.
+
+    Serve para sugestões antigas (migradas) em que ``column_name`` ficou vazio
+    e o SQL candidato só existe como texto.
+    """
+    for text in (suggestion.suggested_sql or "", suggestion.rationale or ""):
+        if not text:
+            continue
+        match = _INDEX_SQL_RE.search(text)
+        if match is None:
+            continue
+        if re.search(r"\bUNIQUE\b", match.group(0), re.IGNORECASE):
+            # A aplicação automática só cria índice simples; não descaracterize.
+            continue
+        qualified = _split_qualified(match.group("table"))
+        if not qualified or qualified[-1].casefold() != table_name.casefold():
+            continue
+        columns = parse_column_list(match.group("columns"))
+        if columns:
+            return columns
+    return None
+
+
+def unsupported_index_proposal(suggestion: Suggestion) -> str | None:
+    """Detecta propostas de índice que a aplicação automática não reproduz."""
+    text = f"{suggestion.suggested_sql or ''}\n{suggestion.rationale or ''}"
+    if re.search(r"\bDROP\s+INDEX\b", text, re.IGNORECASE):
+        return (
+            "A sugestão propõe remover um índice; a aplicação automática só cria "
+            "índices. Aplique o SQL candidato manualmente."
+        )
+    if re.search(r"\bCREATE\s+UNIQUE\s+INDEX\b", text, re.IGNORECASE):
+        return (
+            "A sugestão propõe um índice único; a aplicação automática cria apenas "
+            "índices simples. Aplique o SQL candidato manualmente."
+        )
+    return None
+
+
 class ChangeApplyService:
     """Orquestra prévia, execução e auditoria de mudanças no banco alvo."""
 
@@ -105,7 +192,12 @@ class ChangeApplyService:
         if not settings.db_write_enabled:
             blockers.append("Escrita desativada: defina DB_WRITE_ENABLED=true.")
         if self.context.write_engine is None:
-            blockers.append("Conexão de escrita ausente: defina WRITE_DATABASE_URL.")
+            blockers.append(
+                "Conexão de escrita ausente: defina WRITE_DATABASE_URL com uma role "
+                "de DDL que seja dona das tabelas do schema analisado "
+                "(CREATE INDEX exige ownership; a role do armazenamento interno "
+                "não serve)."
+            )
         if self.context.write_engine is not None and (
             settings.write_database_url
             and str(self.context.write_engine.url)
@@ -144,6 +236,64 @@ class ChangeApplyService:
             None,
         )
 
+    def _write_precondition_blockers(self, table_name: str, action: str) -> list[str]:
+        """Confere conexão e privilégios da role de escrita antes de aplicar.
+
+        ``get_write_engine`` cria a engine sem conectar; sem esta checagem uma
+        senha errada só apareceria no momento da execução.
+        """
+        engine = self.context.write_engine
+        if engine is None:
+            return []
+        try:
+            with engine.connect() as connection:
+                connection.execute(text("SELECT 1"))
+        except Exception as exc:
+            detail = str(exc).strip().splitlines()[0][:240]
+            return [
+                "Não foi possível conectar com WRITE_DATABASE_URL "
+                f"({detail}). Confira host, porta, senha e usuário (role)."
+            ]
+        if engine.dialect.name != "postgresql":
+            return []
+        try:
+            with engine.connect() as connection:
+                row = connection.execute(
+                    text(
+                        "SELECT current_user AS role, "
+                        "(SELECT rolsuper FROM pg_roles WHERE rolname = current_user) "
+                        "AS is_super, "
+                        "has_schema_privilege(current_user, :schema, 'CREATE') "
+                        "AS can_create, "
+                        "pg_get_userbyid(c.relowner) AS owner "
+                        "FROM pg_class c "
+                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = :schema AND c.relname = :table "
+                        "AND c.relkind IN ('r', 'p')"
+                    ),
+                    {"schema": self.context.schema, "table": table_name},
+                ).mappings().first()
+        except Exception:
+            return []
+        if row is None:
+            return [
+                f"Tabela {table_name!r} não encontrada na conexão de escrita; "
+                "confirme que WRITE_DATABASE_URL aponta para o banco analisado."
+            ]
+        problems: list[str] = []
+        if action == "index" and not row["can_create"]:
+            problems.append(
+                f"A role de escrita {row['role']!r} não tem privilégio CREATE "
+                f"no schema {self.context.schema!r}."
+            )
+        if not row["is_super"] and row["owner"] != row["role"]:
+            problems.append(
+                f"A role de escrita {row['role']!r} não é dona da tabela "
+                f"{table_name!r} (owner: {row['owner']!r}); CREATE INDEX e "
+                "COMMENT ON exigem ownership."
+            )
+        return problems
+
     def _build_sql(
         self, suggestion: Suggestion, action: str
     ) -> tuple[str | None, list[str], list[str]]:
@@ -159,51 +309,118 @@ class ChangeApplyService:
             return None, ["Tabela não encontrada no schema analisado."], warnings
 
         qualified = _quote_qualified(engine, self.context.schema, table.name)
-        column = (suggestion.column_name or "").strip()
+        columns = parse_column_list(suggestion.column_name)
+        if columns is None:
+            return (
+                None,
+                [
+                    "Coluna alvo (column_name) inválida. Use um identificador ou "
+                    "uma lista separada por vírgulas."
+                ],
+                warnings,
+            )
+
+        blockers.extend(self._write_precondition_blockers(table.name, action))
 
         if action == "index":
-            if not column:
+            unsupported = unsupported_index_proposal(suggestion)
+            if unsupported:
+                return None, [unsupported], warnings
+            inferred = False
+            if not columns:
+                inferred_columns = infer_index_columns(suggestion, table.name)
+                if inferred_columns:
+                    columns = inferred_columns
+                    inferred = True
+            if not columns:
                 return (
                     None,
                     [
                         "Informe a coluna alvo (column_name) para gerar o índice. "
+                        "Você também pode preencher o SQL candidato com um CREATE INDEX "
+                        "para que as colunas sejam extraídas dele. "
                         "Edite a sugestão antes de aplicar."
                     ],
                     warnings,
                 )
-            column_names = {item.name.casefold() for item in table.columns}
-            if column.casefold() not in column_names:
+
+            available = {item.name.casefold(): item.name for item in table.columns}
+            resolved: list[str] = []
+            for name in columns:
+                canonical = available.get(name.casefold())
+                if canonical is None:
+                    return (
+                        None,
+                        [f"Coluna {name!r} não existe na tabela {table.name!r}."],
+                        warnings,
+                    )
+                if canonical not in resolved:
+                    resolved.append(canonical)
+            if not resolved:
                 return (
                     None,
-                    [f"Coluna {column!r} não existe na tabela {table.name!r}."],
+                    ["Informe ao menos uma coluna alvo para gerar o índice."],
                     warnings,
                 )
+            if inferred:
+                warnings.append(
+                    "Colunas extraídas do SQL candidato da sugestão porque "
+                    "column_name estava vazio; o SQL executado é gerado pelo servidor."
+                )
+
             indexed_leading = {
                 index.column_names[0].casefold()
                 for index in table.indexes
                 if index.column_names
             }
             indexed_leading.update(item.casefold() for item in table.primary_key)
-            if column.casefold() in indexed_leading:
+            indexed_columns = [
+                tuple(item.casefold() for item in index.column_names)
+                for index in table.indexes
+                if index.column_names
+            ]
+            if table.primary_key:
+                indexed_columns.append(
+                    tuple(item.casefold() for item in table.primary_key)
+                )
+            target_columns = tuple(item.casefold() for item in resolved)
+
+            if len(target_columns) == 1:
+                if target_columns[0] in indexed_leading:
+                    return (
+                        None,
+                        [
+                            f"A coluna {resolved[0]!r} já é a primeira coluna de um índice "
+                            "ou da chave primária; criar outro índice seria redundante."
+                        ],
+                        warnings,
+                    )
+            elif any(
+                existing[: len(target_columns)] == target_columns
+                for existing in indexed_columns
+            ):
                 return (
                     None,
                     [
-                        f"A coluna {column!r} já é a primeira coluna de um índice "
-                        "ou da chave primária; criar outro índice seria redundante."
+                        "Já existe um índice com essas colunas na mesma ordem; "
+                        "criar outro índice seria redundante."
                     ],
                     warnings,
                 )
-            index_name = _index_name(self.context.schema, table.name, column)
-            index_ref = _quote_ident(engine, index_name)
-            if engine.dialect.name == "postgresql":
-                index_ref = (
-                    f"{engine.dialect.identifier_preparer.quote_identifier(self.context.schema)}."
-                    f"{index_ref}"
+            elif target_columns[0] in indexed_leading:
+                warnings.append(
+                    f"A coluna {resolved[0]!r} já é a primeira coluna de um índice; "
+                    "avalie se o índice composto é realmente necessário."
                 )
-                target = qualified
-            elif engine.dialect.name == "sqlite":
-                # SQLite qualifica o *nome do índice* com o schema; a tabela no
-                # ON não aceita schema.tabela na sintaxe de CREATE INDEX.
+
+            index_name = _index_name(
+                self.context.schema, table.name, "_".join(resolved)
+            )
+            index_ref = _quote_ident(engine, index_name)
+            if engine.dialect.name == "sqlite":
+                # SQLite aceita o *nome do índice* qualificado com o schema; a
+                # tabela no ON não. No PostgreSQL o nome do índice NÃO pode ser
+                # qualificado: ele é criado no mesmo schema da tabela.
                 index_ref = (
                     f"{engine.dialect.identifier_preparer.quote_identifier(self.context.schema)}."
                     f"{index_ref}"
@@ -211,10 +428,8 @@ class ChangeApplyService:
                 target = _quote_ident(engine, table.name)
             else:
                 target = qualified
-            sql = (
-                f"CREATE INDEX {index_ref} ON {target} "
-                f"({_quote_ident(engine, column)});"
-            )
+            column_sql = ", ".join(_quote_ident(engine, item) for item in resolved)
+            sql = f"CREATE INDEX {index_ref} ON {target} ({column_sql});"
             return sql, blockers, warnings
 
         # documentation -> COMMENT ON
@@ -227,6 +442,12 @@ class ChangeApplyService:
                 ],
                 warnings,
             )
+        if len(columns) > 1:
+            return (
+                None,
+                ["Comentário de documentação aceita apenas uma coluna alvo."],
+                warnings,
+            )
         comment = (suggestion.description or "").strip()
         if not comment:
             return None, ["Descrição vazia; não há comentário para aplicar."], warnings
@@ -235,7 +456,8 @@ class ChangeApplyService:
             warnings.append(
                 f"Comentário truncado em {MAX_COMMENT_LENGTH} caracteres."
             )
-        if column:
+        if columns:
+            column = columns[0]
             column_names = {item.name.casefold() for item in table.columns}
             if column.casefold() not in column_names:
                 return (

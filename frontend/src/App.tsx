@@ -1800,11 +1800,11 @@ function SuggestionEditModal({
               </select>
             </label>
             <label>
-              Coluna alvo (opcional)
+              Coluna(s) alvo (opcional)
               <input
                 value={form.column_name}
                 onChange={(e) => update("column_name", e.target.value)}
-                placeholder="ex.: cd_status"
+                placeholder="ex.: cd_status ou cd_canal, cd_status"
               />
             </label>
             <label>

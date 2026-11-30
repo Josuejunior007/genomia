@@ -48,6 +48,7 @@ from app.services.change_apply_service import (
     ApplyBlockedError,
     ApplyContext,
     ChangeApplyService,
+    parse_column_list,
 )
 from app.services.schema_service import SchemaService
 
@@ -156,23 +157,36 @@ def _resolve_target(table_name: str, column_name: str | None) -> tuple[str, str 
 
     resolved_column = None
     if column_name:
-        match = next(
-            (
-                column
-                for column in table.columns
-                if column.name.casefold() == column_name.casefold()
-            ),
-            None,
-        )
-        if match is None:
+        names = parse_column_list(column_name)
+        if not names:
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    f"Coluna {column_name!r} não encontrada na tabela "
-                    f"{table.name!r}."
+                    "Informe uma coluna válida ou uma lista separada por "
+                    f"vírgulas (recebido: {column_name!r})."
                 ),
             )
-        resolved_column = match.name
+        resolved: list[str] = []
+        for name in names:
+            match = next(
+                (
+                    column
+                    for column in table.columns
+                    if column.name.casefold() == name.casefold()
+                ),
+                None,
+            )
+            if match is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"Coluna {name!r} não encontrada na tabela "
+                        f"{table.name!r}."
+                    ),
+                )
+            if match.name not in resolved:
+                resolved.append(match.name)
+        resolved_column = ", ".join(resolved)
     return table.name, resolved_column
 
 

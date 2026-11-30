@@ -137,6 +137,32 @@ Lembre: o frontend também envia a persona selecionada.
 `DB_WRITE_ENABLED=false` ou `WRITE_DATABASE_URL` vazio. Configure uma role de DDL
 dedicada e reinicie.
 
+### "Conexão de escrita ausente"
+`WRITE_DATABASE_URL` não está definida. A role usada ali precisa ser **dona das
+tabelas** do schema analisado: `CREATE INDEX` exige ownership. A role
+`genomia_app_writer` do armazenamento interno não serve (ela só tem acesso ao
+schema `genomai_app`). No Supabase, use a connection string da role `postgres`
+para testar.
+
+### "Não foi possível conectar com WRITE_DATABASE_URL"
+A prévia agora confere a conexão antes de liberar o botão. O texto entre
+parênteses é o erro do PostgreSQL: `password authentication failed` significa
+senha errada para a role da URL. Na role `postgres.<ref>` do Supabase, use a
+senha do banco (Dashboard → Project Settings → Database), não a senha de
+`genomia_app_writer` ou de outra role.
+
+### "must be owner of table" ao aplicar
+A role de `WRITE_DATABASE_URL` tem GRANT de DML, mas não é dona da tabela. Use a
+role owner (no Supabase, `postgres`) ou transfira a ownership das tabelas para a
+role de DDL.
+
+### "Informe a coluna alvo (column_name)"
+A sugestão `index` está sem coluna alvo e não há `CREATE INDEX` no SQL candidato
+de onde extrair as colunas. Abra **Editar** e informe uma coluna existente (ou
+`a, b` para índice composto). O campo `column_name` aceita lista separada por
+vírgulas. Quando o SQL candidato existe, o servidor extrai as colunas dele e
+mostra um aviso na prévia; o SQL executado continua sendo gerado pelo servidor.
+
 ### "A sugestão precisa estar aprovada"
 A aplicação só ocorre após `POST /review` com `decision=approved` (ou após
 reabrir/editar e aprovar novamente).
