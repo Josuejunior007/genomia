@@ -1,0 +1,91 @@
+# =====================================================================
+# Deploy do GenomAI na Render (plano Free)
+#
+# Como usar:
+#   Render Dashboard > New > Blueprint > selecione este repositório.
+#   A Render lê este arquivo e cria os DOIS serviços de uma vez.
+#
+# Segredos usados com `sync: false` NÃO ficam neste arquivo: a Render pede
+# os valores no assistente de criação e guarda só no cofre dela.
+# Copie os valores do seu `.env` local.
+#
+# Limites do plano Free: 512 MB de RAM, dorme após 15 min sem tráfego
+# (volta em ~1 min) e 750 horas de instância por mês.
+# =====================================================================
+
+services:
+  # -------------------------------------------------------------------
+  # 1) API — FastAPI servido pelo uvicorn
+  # -------------------------------------------------------------------
+  - type: web
+    name: genomai-demo-api
+    runtime: python
+    plan: free
+    # Mesma região do Supabase (aws-0-us-east), para menor latência.
+    region: virginia
+    branch: master
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      # Python 3.14 confere com o ambiente onde os testes passaram.
+      - key: PYTHON_VERSION
+        value: "3.14.10"
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: APP_ENV
+        value: production
+
+      # --- Banco analisado (role somente leitura) — valor do .env ---
+      - key: DATABASE_URL
+        sync: false
+      - key: DB_SCHEMA
+        value: public
+      - key: DB_READ_ONLY
+        value: "true"
+
+      # --- Armazenamento interno (sugestões/auditoria) — valor do .env ---
+      - key: APP_DATABASE_URL
+        sync: false
+      - key: APP_DB_SCHEMA
+        value: genomai_app
+      - key: APP_DB_AUTO_CREATE
+        value: "false"
+      - key: APP_STORE_REQUIRE_REMOTE
+        value: "true"
+
+      # --- Aplicação de mudanças (mantida ligada para a apresentação) ---
+      - key: WRITE_DATABASE_URL
+        sync: false
+      - key: DB_WRITE_ENABLED
+        value: "true"
+
+      # --- IA ---
+      - key: AI_ENABLED
+        value: "true"
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-20b
+
+      # Precisa ser exatamente a origem do static site abaixo.
+      # Se a Render gerar outro subdomínio, ajuste e faça redeploy.
+      - key: CORS_ORIGINS
+        value: '["https://genomai-demo-web.onrender.com"]'
+
+  # -------------------------------------------------------------------
+  # 2) Frontend — React + Vite, build estático no CDN da Render
+  # -------------------------------------------------------------------
+  - type: web
+    name: genomai-demo-web
+    runtime: static
+    branch: master
+    buildCommand: cd frontend && npm install && npm run build
+    staticPublishPath: frontend/dist
+    autoDeployTrigger: commit
+    envVars:
+      # O Vite grava essa URL DENTRO do bundle durante o build.
+      # Se mudar depois, use "Clear build cache & deploy".
+      - key: VITE_API_URL
+        value: https://genomai-demo-api.onrender.com

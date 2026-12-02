@@ -43,6 +43,7 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  API_URL,
   api,
   getStoredPersona,
   setStoredPersona,
@@ -433,7 +434,7 @@ function App() {
               <strong>Precisa de ajuda?</strong>
               <p>Consulte o guia do GenomAI.</p>
               <a
-                href="http://127.0.0.1:8000/docs"
+                href={`${API_URL}/docs`}
                 target="_blank"
                 rel="noreferrer"
               >

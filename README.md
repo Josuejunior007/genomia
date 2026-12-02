@@ -186,6 +186,7 @@ Referência completa: [docs/api-reference.md](docs/api-reference.md) e
 - [Personas e permissões](docs/personas-permissoes.md)
 - [Integração com outros bancos e IAs](docs/integracao-outros-bancos-e-ias.md)
 - [Operação, testes e troubleshooting](docs/operacao-e-testes.md)
+- [Deploy na Render](docs/deploy-render.md)
 - [Decisões de arquitetura (ADRs)](docs/decisoes-arquiteturais.md)
 
 ---

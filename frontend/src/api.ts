@@ -6,7 +6,7 @@
  * conveniência de UX, nunca a barreira de segurança.
  */
 
-const API_URL = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+export const API_URL = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
 
 const PERSONA_STORAGE_KEY = "genomai.persona";
 export const PERSONA_IDS = ["leitor", "analista", "desenvolvedor", "administrador"] as const;
