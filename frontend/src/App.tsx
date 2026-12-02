@@ -146,7 +146,11 @@ function App() {
       personasResult = results[3],
       storageResult = results[4];
     if (health.status === "fulfilled") setConnected(true);
-    else {
+    else if (results.some((result) => result.status === "fulfilled")) {
+      // Uma chamada isolada pode falhar no cold start da Render; se qualquer
+      // outra respondeu, a API está no ar e a tela não deve parecer quebrada.
+      setConnected(true);
+    } else {
       setConnected(false);
       setError(
         health.reason instanceof Error

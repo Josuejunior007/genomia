@@ -317,15 +317,48 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_URL}${path}`, {
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// No plano Free da Render a API pode falhar na primeira requisição enquanto
+// acorda ("cold start") ou durante a troca de deploy. Erros de rede aparecem
+// como TypeError e respostas de borda (502/503/504) também são passageiras.
+// Repetimos apenas GET, que é idempotente, para não duplicar POST/PATCH.
+const RETRY_DELAYS_MS = [1500, 4000];
+const RETRYABLE_STATUS = new Set([502, 503, 504]);
+
+async function fetchWithRetry(path: string, init?: RequestInit): Promise<Response> {
+  const url = `${API_URL}${path}`;
+  const method = (init?.method ?? "GET").toUpperCase();
+  const canRetry = method === "GET";
+  const options: RequestInit = {
     ...init,
     headers: {
       "Content-Type": "application/json",
       "X-GenomAI-Persona": currentPersona,
       ...init?.headers,
     },
-  });
+  };
+  const maxRetries = canRetry ? RETRY_DELAYS_MS.length : 0;
+
+  for (let attempt = 0; ; attempt += 1) {
+    if (attempt > 0) await sleep(RETRY_DELAYS_MS[attempt - 1]);
+    try {
+      const response = await fetch(url, options);
+      if (canRetry && attempt < maxRetries && RETRYABLE_STATUS.has(response.status)) {
+        continue;
+      }
+      return response;
+    } catch (error) {
+      const isNetworkError = error instanceof TypeError;
+      if (!canRetry || !isNetworkError || attempt >= maxRetries) throw error;
+    }
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetchWithRetry(path, init);
   if (!response.ok) {
     const body = await response.json().catch(() => null);
     const detail = body?.detail;
